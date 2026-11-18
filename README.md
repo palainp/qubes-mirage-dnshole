@@ -39,8 +39,8 @@ qvm-run -p dev 'cat qubes-mirage-hole/dist/qubes-dnshole.xen' > vmlinuz
 qvm-create \
   --property kernel=mirage-dnshole \
   --property kernelopts='' \
-  --property memory=64 \
-  --property maxmem=64 \
+  --property memory=128 \
+  --property maxmem=128 \
   --property netvm=sys-firewall \
   --property provides_network=True \
   --property vcpus=1 \
@@ -52,6 +52,10 @@ qvm-create \
 qvm-features sys-mirage-dnshole no-default-kernelopts 1
 qvm-features mirage-firewall skip-update 1
 ```
+
+About the amount of memory dedicated to the unikernel, there are two notes to keep in mind:
+- the internal DNS trie memory usage depends on the size of the list, you may need to adapt the memory allocated for the unikernel according to your list, and the proposed value is known to work with the following proposed list.
+- using `--subdomains=true` increases the memory used by the DNS trie, so you must increase the memory to 200MB. Otherwise, either the unikernel crashes with OOM, or it burns the CPU to 100% because it triggers a full GC for each packet.
 
 In order to use it, you will also need to download a blocking list (or create it by yourself), tar store it, as a tarball in the root volume of your unikernel VM:
 ```bash
