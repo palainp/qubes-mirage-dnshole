@@ -313,128 +313,104 @@ module Main (KV : Mirage_kv.RO) = struct
         | Some packet -> to_upstream t packet
         | None -> Lwt.return_unit)
 
-  (* clients packets to upstream *)
-  let handle_private t primary_t vif packet =
-    let _ = Qubes.Misc.check_memory ~fraction:20 () in
-    (* TODO: do something when Memory_critical is returned *)
+  let forward_via_nat t packet =
     match Mirage_nat_lru.translate t.table packet with
     | Ok packet -> to_upstream t packet
     | Error `TTL_exceeded ->
         Logs.warn (fun m -> m "TTL exceeded");
         Lwt.return_unit
-    | Error `Untranslated ->
-        (* A new flow packet *)
-        let (`IPv4 (hdr, payload)) = packet in
-        let dns0, dns1 = t.dns in
-        (* Let's check if we have a DNS packet, otherwise forward it upstream *)
-        if compare dns0 hdr.Ipv4_packet.dst || compare dns1 hdr.Ipv4_packet.dst
-        then
-          match
-            match payload with
-            | `TCP (tcp, payload) ->
-                let tcp_hdr =
-                  {
-                    tcp with
-                    src_port = tcp.Tcp.Tcp_packet.dst_port;
-                    dst_port = tcp.Tcp.Tcp_packet.src_port;
-                  }
-                in
-                Some (`TCP tcp_hdr, payload)
-            | `UDP (udp, payload) ->
-                let udp_hdr : Udp_packet.t =
-                  {
-                    src_port = udp.Udp_packet.dst_port;
-                    dst_port = udp.Udp_packet.src_port;
-                  }
-                in
-                Some (`UDP udp_hdr, payload)
-            | `ICMP _ -> None
-          with
-          | None ->
-              (* ICMP for Qubes DNS addresses: forward uplink otherwise many fail to NAT logs will appears :) *)
-              nat_and_forward t packet
-          | Some (l4_hdr, payload) -> (
-              match Dns.Packet.decode (Cstruct.to_string payload) with
-              | Error _ ->
-                  (* Unable to decode the packet: drop *)
-                  Lwt.return_unit
-              | Ok dns_packet -> (
-                  let question = dns_packet.Dns.Packet.question in
-                  let response =
-                    match
-                      (pass (), Dns_server.handle_question primary_t question)
-                    with
-                    | true, Ok _ (* allow list and name listed *)
-                    | false, Error _ ->
-                        (* or deny list and name not listed *)
-                        None
-                    | true, Error _ ->
-                        (* allow list and name not listed: no answer in the trie, build one *)
-                        Some (localhost_answer question)
-                    | false, Ok answer ->
-                        (* deny list and name listed: the trie holds the localhost answer *)
-                        Some answer
+    | Error `Untranslated -> nat_and_forward t packet
+
+  (* clients packets to upstream: inspect every DNS packet BEFORE NAT lookup
+     so reused UDP source ports and TCP streams cannot bypass the DNS filter *)
+  let handle_private t primary_t vif packet =
+    let _ = Qubes.Misc.check_memory ~fraction:20 () in
+    let (`IPv4 (hdr, payload)) = packet in
+    let dns0, dns1 = t.dns in
+    if compare dns0 hdr.Ipv4_packet.dst || compare dns1 hdr.Ipv4_packet.dst
+    then
+      match payload with
+      | `TCP (tcp, _) when tcp.Tcp.Tcp_packet.dst_port = 53 ->
+          (* Stateless packet NAT cannot safely inspect DNS over an established
+             TCP stream without stream reassembly; drop TCP/53 to prevent bypass *)
+          Log.warn (fun f -> f "Dropping TCP DNS packet from %a to enforce DNS inspection"
+            Ipaddr.V4.pp hdr.Ipv4_packet.src);
+          Lwt.return_unit
+      | `UDP (udp, dns_payload) when udp.Udp_packet.dst_port = 53 -> (
+          let udp_hdr : Udp_packet.t =
+            {
+              src_port = udp.Udp_packet.dst_port;
+              dst_port = udp.Udp_packet.src_port;
+            }
+          in
+          match Dns.Packet.decode (Cstruct.to_string dns_payload) with
+          | Error _ ->
+              (* Unable to decode the packet: drop *)
+              Lwt.return_unit
+          | Ok dns_packet -> (
+              let question = dns_packet.Dns.Packet.question in
+              let response =
+                match
+                  (pass (), Dns_server.handle_question primary_t question)
+                with
+                | true, Ok _ (* allow list and name listed *)
+                | false, Error _ ->
+                    (* or deny list and name not listed *)
+                    None
+                | true, Error _ ->
+                    (* allow list and name not listed: no answer in the trie, build one *)
+                    Some (localhost_answer question)
+                | false, Ok answer ->
+                    (* deny list and name listed: the trie holds the localhost answer *)
+                    Some answer
+              in
+              match response with
+              | None -> forward_via_nat t packet
+              | Some (flags, data, additional) ->
+                  let domain =
+                    Domain_name.to_string
+                      (fst dns_packet.Dns.Packet.question)
                   in
-                  match response with
-                  | None -> nat_and_forward t packet
-                  | Some (flags, data, additional) ->
-                      let domain =
-                        Domain_name.to_string
-                          (fst dns_packet.Dns.Packet.question)
-                      in
-                      if
-                        not
-                          (Seq.exists (String.equal domain)
-                             (Queue.to_seq t.notified))
-                      then (
-                        Queue.push domain t.notified;
-                        if Queue.length t.notified > ndomains () then
-                          ignore (Queue.pop t.notified);
-                        Lwt.async (fun () ->
-                            t.notifier >>= function
-                            | Some notifier -> (
-                                Notification.notify notifier
-                                  ~body:
-                                    (Fmt.str "%s (requested by %a)" domain
-                                       Ipaddr.V4.pp hdr.Ipv4_packet.src)
-                                  "Blocked domain"
-                                >|= function
-                                | Ok () -> ()
-                                | Error e ->
-                                    Log.warn (fun f ->
-                                        f "qubes.Notifications: %s" e))
-                            | None -> Lwt.return_unit));
-                      let ip_hdr : Ipv4_packet.t =
-                        {
-                          hdr with
-                          src = hdr.Ipv4_packet.dst;
-                          dst = hdr.Ipv4_packet.src;
-                        }
-                      in
-                      let reply =
-                        Dns.Packet.create ?additional
-                          (fst dns_packet.Dns.Packet.header, flags)
-                          dns_packet.Dns.Packet.question (`Answer data)
-                      in
-                      let ip_payload =
-                        match l4_hdr with
-                        | `TCP tcp ->
-                            let reply_str, _max_size =
-                              Dns.Packet.encode `Tcp reply
-                            in
-                            `TCP (tcp, Cstruct.of_string reply_str)
-                        | `UDP udp ->
-                            let reply_str, _max_size =
-                              Dns.Packet.encode `Udp reply
-                            in
-                            `UDP (udp, Cstruct.of_string reply_str)
-                        | _ -> assert false (* ICMP should not be here *)
-                      in
-                      let nat_packet : Nat_packet.t =
-                        `IPv4 (ip_hdr, ip_payload)
-                      in
-                      to_client vif nat_packet))
-        else nat_and_forward t packet
+                  if
+                    not
+                      (Seq.exists (String.equal domain)
+                         (Queue.to_seq t.notified))
+                  then (
+                    Queue.push domain t.notified;
+                    if Queue.length t.notified > ndomains () then
+                      ignore (Queue.pop t.notified);
+                    Lwt.async (fun () ->
+                        t.notifier >>= function
+                        | Some notifier -> (
+                            Notification.notify notifier
+                              ~body:
+                                (Fmt.str "%s (requested by %a)" domain
+                                   Ipaddr.V4.pp hdr.Ipv4_packet.src)
+                              "Blocked domain"
+                            >|= function
+                            | Ok () -> ()
+                            | Error e ->
+                                Log.warn (fun f ->
+                                    f "qubes.Notifications: %s" e))
+                        | None -> Lwt.return_unit));
+                  let ip_hdr : Ipv4_packet.t =
+                    {
+                      hdr with
+                      src = hdr.Ipv4_packet.dst;
+                      dst = hdr.Ipv4_packet.src;
+                    }
+                  in
+                  let reply =
+                    Dns.Packet.create ?additional
+                      (fst dns_packet.Dns.Packet.header, flags)
+                      dns_packet.Dns.Packet.question (`Answer data)
+                  in
+                  let reply_str, _max_size = Dns.Packet.encode `Udp reply in
+                  let ip_payload = `UDP (udp_hdr, Cstruct.of_string reply_str) in
+                  let nat_packet : Nat_packet.t = `IPv4 (ip_hdr, ip_payload) in
+                  to_client vif nat_packet))
+      | _ -> forward_via_nat t packet
+    else forward_via_nat t packet
 
   (* uplink packets uplink to the destination client *)
   let handle_uplink t packet =
@@ -508,7 +484,17 @@ module Main (KV : Mirage_kv.RO) = struct
                   f "Ignored unknown IPv4 message: %a" Nat_packet.pp_error e);
               Lwt.return_unit
           | Ok None -> Lwt.return_unit
-          | Ok (Some packet) -> handle_private t primary_t vif packet
+          | Ok (Some (`IPv4 (hdr, _) as packet)) ->
+              let client_ip = snd vif.Vif.ipaddr in
+              if not (compare client_ip hdr.Ipv4_packet.src)
+                 || compare client_ip hdr.Ipv4_packet.dst
+              then (
+                Log.warn (fun f ->
+                    f "Dropping spoofed IPv4 packet from %a (src=%a, dst=%a)"
+                      Vif.pp vif Ipaddr.V4.pp hdr.Ipv4_packet.src
+                      Ipaddr.V4.pp hdr.Ipv4_packet.dst);
+                Lwt.return_unit)
+              else handle_private t primary_t vif packet
         in
         let header_size = Ethernet.Packet.sizeof_ethernet
         and input frame =
