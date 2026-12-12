@@ -321,22 +321,29 @@ module Main (KV : Mirage_kv.RO) = struct
         Lwt.return_unit
     | Error `Untranslated -> nat_and_forward t packet
 
-  (* clients packets to upstream: inspect every DNS packet BEFORE NAT lookup
-     so reused UDP source ports and TCP streams cannot bypass the DNS filter *)
+  (* clients packets to upstream: inspect every packet targeting the DNS
+     resolvers BEFORE NAT lookup so reused UDP source ports and TCP streams
+     cannot bypass the DNS filter *)
   let handle_private t primary_t vif packet =
     let _ = Qubes.Misc.check_memory ~fraction:20 () in
+    (* TODO: do something when Memory_critical is returned *)
     let (`IPv4 (hdr, payload)) = packet in
     let dns0, dns1 = t.dns in
-    if compare dns0 hdr.Ipv4_packet.dst || compare dns1 hdr.Ipv4_packet.dst
-    then
+    if compare dns0 hdr.Ipv4_packet.dst || compare dns1 hdr.Ipv4_packet.dst then
       match payload with
-      | `TCP (tcp, _) when tcp.Tcp.Tcp_packet.dst_port = 53 ->
+      | `ICMP _ ->
+          (* ICMP for Qubes DNS addresses: forward uplink otherwise many fail to NAT logs will appears :) *)
+          forward_via_nat t packet
+      | `TCP _ ->
           (* Stateless packet NAT cannot safely inspect DNS over an established
-             TCP stream without stream reassembly; drop TCP/53 to prevent bypass *)
-          Log.warn (fun f -> f "Dropping TCP DNS packet from %a to enforce DNS inspection"
-            Ipaddr.V4.pp hdr.Ipv4_packet.src);
+             TCP stream without stream reassembly; drop TCP to resolver IPs *)
+          Log.warn (fun f ->
+              f
+                "Dropping TCP packet to DNS resolver from %a to enforce DNS \
+                 inspection"
+                Ipaddr.V4.pp hdr.Ipv4_packet.src);
           Lwt.return_unit
-      | `UDP (udp, dns_payload) when udp.Udp_packet.dst_port = 53 -> (
+      | `UDP (udp, dns_payload) -> (
           let udp_hdr : Udp_packet.t =
             {
               src_port = udp.Udp_packet.dst_port;
@@ -353,8 +360,8 @@ module Main (KV : Mirage_kv.RO) = struct
                 match
                   (pass (), Dns_server.handle_question primary_t question)
                 with
-                | true, Ok _ (* allow list and name listed *)
-                | false, Error _ ->
+                | true, Ok _ (* allow list and name listed *) | false, Error _
+                  ->
                     (* or deny list and name not listed *)
                     None
                 | true, Error _ ->
@@ -368,8 +375,7 @@ module Main (KV : Mirage_kv.RO) = struct
               | None -> forward_via_nat t packet
               | Some (flags, data, additional) ->
                   let domain =
-                    Domain_name.to_string
-                      (fst dns_packet.Dns.Packet.question)
+                    Domain_name.to_string (fst dns_packet.Dns.Packet.question)
                   in
                   if
                     not
@@ -406,10 +412,11 @@ module Main (KV : Mirage_kv.RO) = struct
                       dns_packet.Dns.Packet.question (`Answer data)
                   in
                   let reply_str, _max_size = Dns.Packet.encode `Udp reply in
-                  let ip_payload = `UDP (udp_hdr, Cstruct.of_string reply_str) in
+                  let ip_payload =
+                    `UDP (udp_hdr, Cstruct.of_string reply_str)
+                  in
                   let nat_packet : Nat_packet.t = `IPv4 (ip_hdr, ip_payload) in
                   to_client vif nat_packet))
-      | _ -> forward_via_nat t packet
     else forward_via_nat t packet
 
   (* uplink packets uplink to the destination client *)
@@ -486,13 +493,14 @@ module Main (KV : Mirage_kv.RO) = struct
           | Ok None -> Lwt.return_unit
           | Ok (Some (`IPv4 (hdr, _) as packet)) ->
               let client_ip = snd vif.Vif.ipaddr in
-              if not (compare client_ip hdr.Ipv4_packet.src)
-                 || compare client_ip hdr.Ipv4_packet.dst
+              if
+                (not (compare client_ip hdr.Ipv4_packet.src))
+                || compare client_ip hdr.Ipv4_packet.dst
               then (
                 Log.warn (fun f ->
                     f "Dropping spoofed IPv4 packet from %a (src=%a, dst=%a)"
-                      Vif.pp vif Ipaddr.V4.pp hdr.Ipv4_packet.src
-                      Ipaddr.V4.pp hdr.Ipv4_packet.dst);
+                      Vif.pp vif Ipaddr.V4.pp hdr.Ipv4_packet.src Ipaddr.V4.pp
+                      hdr.Ipv4_packet.dst);
                 Lwt.return_unit)
               else handle_private t primary_t vif packet
         in
