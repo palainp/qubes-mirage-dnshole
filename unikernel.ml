@@ -303,7 +303,7 @@ module Main (KV : Mirage_kv.RO) = struct
     | Error `TTL_exceeded ->
         Logs.warn (fun m -> m "TTL exceeded");
         Lwt.return_unit
-    | Error `Untranslated ->
+    | Error `Untranslated -> (
         match
           Mirage_nat_lru.add t.table packet t.uplink.ip
             (fun () -> Some (Randomconv.int16 Mirage_crypto_rng.generate))
@@ -317,7 +317,7 @@ module Main (KV : Mirage_kv.RO) = struct
             (* In all other cases, forward to uplink *)
             match translate t packet with
             | Some packet -> to_upstream t packet
-            | None -> Lwt.return_unit)
+            | None -> Lwt.return_unit))
 
   (* clients packets to upstream *)
   let handle_private t primary_t vif packet =
@@ -325,7 +325,9 @@ module Main (KV : Mirage_kv.RO) = struct
     (* TODO: do something when Memory_critical is returned *)
     let (`IPv4 (hdr, payload)) = packet in
     let dns0, dns1 = t.dns in
-    let target_dns = compare dns0 hdr.Ipv4_packet.dst || compare dns1 hdr.Ipv4_packet.dst in
+    let target_dns =
+      compare dns0 hdr.Ipv4_packet.dst || compare dns1 hdr.Ipv4_packet.dst
+    in
     (* Here we check the following:
        - any ICMP packet is forwarded
        - any packet that does not target DNS addresses is forwarded
@@ -338,14 +340,16 @@ module Main (KV : Mirage_kv.RO) = struct
     | `ICMP _ -> forward t packet
     | (`TCP _ | `UDP _) when not target_dns -> forward t packet
     | `TCP _ ->
-        Logs.warn (fun m -> m "TCP for DNS is not supported (requested by %a): drop"
-          Ipaddr.V4.pp hdr.Ipv4_packet.src);
+        Logs.warn (fun m ->
+            m "TCP for DNS is not supported (requested by %a): drop"
+              Ipaddr.V4.pp hdr.Ipv4_packet.src);
         Lwt.return_unit
-    | `UDP (udp, payload) ->
+    | `UDP (udp, payload) -> (
         match Dns.Packet.decode (Cstruct.to_string payload) with
         | Error _ ->
-            Logs.warn (fun m -> m "UDP non DNS packet for DNS address (requested by %a): drop"
-              Ipaddr.V4.pp hdr.Ipv4_packet.src);
+            Logs.warn (fun m ->
+                m "UDP non DNS packet for DNS address (requested by %a): drop"
+                  Ipaddr.V4.pp hdr.Ipv4_packet.src);
             (* Unable to decode the packet: drop *)
             Lwt.return_unit
         | Ok dns_packet -> (
@@ -354,8 +358,7 @@ module Main (KV : Mirage_kv.RO) = struct
               match
                 (pass (), Dns_server.handle_question primary_t question)
               with
-              | true, Ok _ (* allow list and name listed *)
-              | false, Error _ ->
+              | true, Ok _ (* allow list and name listed *) | false, Error _ ->
                   (* or deny list and name not listed *)
                   None
               | true, Error _ ->
@@ -369,13 +372,11 @@ module Main (KV : Mirage_kv.RO) = struct
             | None -> forward t packet
             | Some (flags, data, additional) ->
                 let domain =
-                  Domain_name.to_string
-                    (fst dns_packet.Dns.Packet.question)
+                  Domain_name.to_string (fst dns_packet.Dns.Packet.question)
                 in
                 if
                   not
-                    (Seq.exists (String.equal domain)
-                       (Queue.to_seq t.notified))
+                    (Seq.exists (String.equal domain) (Queue.to_seq t.notified))
                 then (
                   Queue.push domain t.notified;
                   if Queue.length t.notified > ndomains () then
@@ -391,8 +392,7 @@ module Main (KV : Mirage_kv.RO) = struct
                           >|= function
                           | Ok () -> ()
                           | Error e ->
-                              Log.warn (fun f ->
-                                  f "qubes.Notifications: %s" e))
+                              Log.warn (fun f -> f "qubes.Notifications: %s" e))
                       | None -> Lwt.return_unit));
                 let ip_hdr : Ipv4_packet.t =
                   {
@@ -407,15 +407,11 @@ module Main (KV : Mirage_kv.RO) = struct
                     dns_packet.Dns.Packet.question (`Answer data)
                 in
                 let ip_payload =
-                  let reply_str, _max_size =
-                    Dns.Packet.encode `Udp reply
-                  in
+                  let reply_str, _max_size = Dns.Packet.encode `Udp reply in
                   `UDP (udp, Cstruct.of_string reply_str)
                 in
-                let nat_packet : Nat_packet.t =
-                  `IPv4 (ip_hdr, ip_payload)
-                in
-                to_client vif nat_packet)
+                let nat_packet : Nat_packet.t = `IPv4 (ip_hdr, ip_payload) in
+                to_client vif nat_packet))
 
   (* uplink packets uplink to the destination client *)
   let handle_uplink t packet =
@@ -495,11 +491,11 @@ module Main (KV : Mirage_kv.RO) = struct
               let src = ip.Ipv4_packet.src in
               let client_ip = snd vif.Vif.ipaddr in
               if compare src client_ip then
-                  handle_private t primary_t vif packet
+                handle_private t primary_t vif packet
               else (
                 Log.warn (fun f ->
                     f "Incorrect source IP %a in IP packet from %a (dropping)"
-                    Ipaddr.V4.pp src Ipaddr.V4.pp client_ip);
+                      Ipaddr.V4.pp src Ipaddr.V4.pp client_ip);
                 Lwt.return_unit)
         in
         let header_size = Ethernet.Packet.sizeof_ethernet
