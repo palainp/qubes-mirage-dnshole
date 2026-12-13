@@ -420,6 +420,7 @@ module Main (KV : Mirage_kv.RO) = struct
   (* uplink packets uplink to the destination client *)
   let handle_uplink t packet =
     let _ = Qubes.Misc.check_memory ~fraction:20 () in
+    (* TODO: do something when Memory_critical is returned *)
     match translate t packet with
     | Some frame -> (
         let (`IPv4 (hdr, _payload)) = frame in
