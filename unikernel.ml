@@ -407,8 +407,14 @@ module Main (KV : Mirage_kv.RO) = struct
                     dns_packet.Dns.Packet.question (`Answer data)
                 in
                 let ip_payload =
+                  let udp_hdr : Udp_packet.t =
+                    {
+                      src_port = udp.Udp_packet.dst_port;
+                      dst_port = udp.Udp_packet.src_port;
+                    }
+                  in
                   let reply_str, _max_size = Dns.Packet.encode `Udp reply in
-                  `UDP (udp, Cstruct.of_string reply_str)
+                  `UDP (udp_hdr, Cstruct.of_string reply_str)
                 in
                 let nat_packet : Nat_packet.t = `IPv4 (ip_hdr, ip_payload) in
                 to_client vif nat_packet))
