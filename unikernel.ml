@@ -508,7 +508,17 @@ module Main (KV : Mirage_kv.RO) = struct
                   f "Ignored unknown IPv4 message: %a" Nat_packet.pp_error e);
               Lwt.return_unit
           | Ok None -> Lwt.return_unit
-          | Ok (Some packet) -> handle_private t primary_t vif packet
+          | Ok (Some packet) ->
+              let (`IPv4 (ip, _)) = packet in
+              let src = ip.Ipv4_packet.src in
+              let client_ip = snd vif.Vif.ipaddr in
+              if src = client_ip then
+                  handle_private t primary_t vif packet
+              else (
+                Log.warn (fun f ->
+                    f "Incorrect source IP %a in IP packet from %a (dropping)"
+                    Ipaddr.V4.pp src Ipaddr.V4.pp client_ip);
+                Lwt.return_unit)
         in
         let header_size = Ethernet.Packet.sizeof_ethernet
         and input frame =
